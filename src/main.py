@@ -132,11 +132,13 @@ def save_answers(predictions, out=OUT):
 
 
 def fit_catboost(train, validation, truth, trials, out, *, features=None, device="cpu"):
-    study, _ = tune_catboost(
+    study, best = tune_catboost(
         train, validation, truth, trials=trials, features=features, device=device
     )
     report = pd.DataFrame({"NDCG": [study.best_value]}, index=["CatBoost@10"])
     print(report.to_string())
+    out.mkdir(parents=True, exist_ok=True)
+    best.save(out / "validation_ranker.cbm")
 
     # Только после оценки разрешаем модели увидеть разметку валидационного среза.
     final_model = CatBoostRanker(features=features, device=device, **study.best_params)
@@ -150,8 +152,12 @@ def train_pipeline(trials, out, *, device="cpu"):
     return fit_catboost(train, validation, truth, trials, out, device=device)
 
 
-def train_ensemble(ranker, trials, epochs, out, *, device="cpu"):
-    params, sasrec_validation = tune_generators(out, trials, epochs, device=device)
+def train_ensemble(
+    ranker, trials, epochs, out, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS
+):
+    params, sasrec_validation = tune_generators(
+        out, trials, epochs, device=device, sasrec_sample_users=sasrec_sample_users
+    )
     train, _ = ensemble_fold(-2 * DAY, params, out, device=device)
     validation, truth = ensemble_fold(
         -DAY, params, out, sasrec_checkpoint=sasrec_validation, device=device
@@ -190,9 +196,11 @@ def _check_device(device, *, neural, catboost, training):
 
 def main(
     trials=None, checkpoint=None, *, model=None, out=OUT, epochs=30,
-    run_baseline=False, ranker=None, device="cpu",
+    run_baseline=False, ranker=None, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
 ):
     out = Path(out)
+    if sasrec_sample_users < 0:
+        raise ValueError("--sasrec-sample-users должен быть неотрицательным.")
     if epochs < 1 or (trials is not None and trials < 1):
         raise ValueError("Число эпох и испытаний должно быть положительным.")
     if ranker not in (None, "catboost", "dcn"):
@@ -223,7 +231,9 @@ def main(
         ranker = ranker or "catboost"
         _check_device(device, neural=True, catboost=ranker == "catboost", training=True)
         folder = out / "ensemble"
-        params, path = train_ensemble(ranker, trials, epochs, folder, device=device)
+        params, path = train_ensemble(
+            ranker, trials, epochs, folder, device=device, sasrec_sample_users=sasrec_sample_users
+        )
         predictions = predict_test(
             _ranker(path, ranker, device), params=params, out=folder, device=device
         )
@@ -248,7 +258,9 @@ def main(
     answers = out if model == "catboost" else out / model
     if checkpoint is None:
         if model == "sasrec":
-            checkpoint = tune_sasrec(out=out, trials=trials, epochs=epochs, device=device)
+            checkpoint = tune_sasrec(
+                out=out, trials=trials, epochs=epochs, device=device, sample_users=sasrec_sample_users
+            )
         elif model == "dcn_v2":
             train = build_fold(-2 * DAY)[0]
             validation, truth, _ = build_fold(-DAY)
@@ -284,6 +296,10 @@ def parse_args(argv=None):
                         help="Устройство для CatBoost, DCN-V2 и SASRec (по умолчанию cpu)")
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--epochs", type=int, default=30, help="Лимит эпох нейросети")
+    parser.add_argument(
+        "--sasrec-sample-users", type=int, default=SASRec.DEFAULT_SAMPLE_USERS,
+        help="Лимит покупателей для обучения SASRec (по умолчанию %(default)s, 0 — все)",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--trials", type=int, help="Число испытаний Optuna на каждую модель")
     mode.add_argument("--checkpoint", type=Path, help="pipeline.json или .ckpt одиночной модели")

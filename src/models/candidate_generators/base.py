@@ -9,7 +9,7 @@ from src.data import GROUP, PAIR
 
 
 class HistoryGenerator(ABC):
-    """Модель обучается на всех покупателях, персональные признаки берутся из среза."""
+    """История обучения и персональные признаки ограничены одной границей времени."""
 
     extra_scores = {}
 
@@ -43,8 +43,8 @@ class HistoryGenerator(ABC):
     def _score(self, group, queries, limit):
         """Вернуть тройки (q, item_id, score) для одной микрокатегории и региона."""
 
-    def predict(self, queries):
-        batches = list(self.predict_batches(queries))
+    def predict(self, queries, *, progress=None):
+        batches = list(self.predict_batches(queries, progress=progress))
         if not batches:
             return pd.DataFrame(
                 columns=[
@@ -63,7 +63,7 @@ class HistoryGenerator(ABC):
             )
         return pd.concat(batches, ignore_index=True).sort_values(["q", "pos"], ignore_index=True)
 
-    def predict_batches(self, queries, batch_size=15_000, *, yield_empty=False):
+    def predict_batches(self, queries, batch_size=15_000, *, yield_empty=False, progress=None):
         if not self._fitted:
             raise RuntimeError("Сначала вызовите fit().")
         if batch_size < 1:
@@ -83,6 +83,8 @@ class HistoryGenerator(ABC):
             for group, part in batch.partition_by(GROUP, as_dict=True).items():
                 limit = self.k + 1 + (part["contacts"].max() or 0)
                 scores.extend(self._score(group, part, limit))
+                if progress is not None:
+                    progress(part.height)
             if not scores and not yield_empty:
                 continue
             pairs = pl.DataFrame(scores, schema=schema, orient="row")

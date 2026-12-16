@@ -50,18 +50,19 @@ def _history_metrics(lists, history):
     for stage, reco in lists.items():
         frames.append(reco.assign(user_id=stage + "/" + reco.user_id.astype(str)))
     combined = pd.concat(frames, ignore_index=True)
+    k = int(combined["rank"].max())
     prev = pd.DataFrame(
         {col: history[col].to_numpy() for col in ("user_id", "item_id")}, copy=False
     )
     values = {}
     for name, norm in [("AvgRecPopularity", False), ("AvgRecPopularityNorm", True)]:
-        metric = AvgRecPopularity(k=100, normalize=norm)
+        metric = AvgRecPopularity(k=k, normalize=norm)
         values[name] = metric.calc_per_user(combined, prev)
 
     # Для MIUF нужны аудитории рекомендованных объявлений и число покупателей.
     # Для остальных объявлений достаточно сохранить по одному событию каждого покупателя.
     keep = prev.item_id.isin(combined.item_id.unique()) | ~prev.user_id.duplicated()
-    values["MeanInvUserFreq"] = MeanInvUserFreq(k=100).calc_per_user(combined, prev.loc[keep])
+    values["MeanInvUserFreq"] = MeanInvUserFreq(k=k).calc_per_user(combined, prev.loc[keep])
     per_query = pd.DataFrame(values)
     return per_query.groupby(per_query.index.str.split("/").str[0]).mean()
 
@@ -73,11 +74,16 @@ def report(candidates, ranked, truth, catalog, cutoff):
         ("TopPersonal", candidates, 10),
         ("CatBoost", ranked, 10),
     ]
+    return stage_report(stages, truth, catalog, cutoff)
+
+
+def stage_report(stages, truth, catalog, cutoff):
+    """Сравнить произвольные выдачи (название, рекомендации, K) на одном срезе."""
     lists = {}
     results = {}
     for name, reco, k in stages:
         stage = f"{name}@{k}"
-        lists[stage] = reco.loc[reco["rank"] <= k]
+        reco = reco.loc[reco["rank"] <= k]
         metrics = {
             "Recall": Recall(k=k),
             "NDCG": NDCG(k=k, divide_by_achievable=True),
@@ -87,13 +93,20 @@ def report(candidates, ranked, truth, catalog, cutoff):
             "CatalogCoverage": CatalogCoverage(k=k),
             "CatalogCoverageNorm": CatalogCoverage(k=k, normalize=True),
         }
+        if reco.empty:
+            results[stage] = dict.fromkeys(metrics, 0.0)
+            continue
+        lists[stage] = reco
         results[stage] = calc_metrics(metrics, reco, interactions=truth, catalog=catalog)
 
+    table = pd.DataFrame.from_dict(results, orient="index").rename_axis("stage")
+    if not lists:
+        return table.assign(AvgRecPopularity=float("nan"), AvgRecPopularityNorm=float("nan"),
+                            MeanInvUserFreq=float("nan"))
     history = (
         pl.scan_parquet("data/history.parquet")
         .filter(pl.col("event_time_offset_us") < cutoff)
         .select("user_id", "item_id")
         .collect(engine="streaming")
     )
-    table = pd.DataFrame.from_dict(results, orient="index")
     return table.join(_history_metrics(lists, history)).rename_axis("stage")

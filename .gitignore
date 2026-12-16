@@ -2,6 +2,7 @@ data/
 __pycache__/
 .ipynb_checkpoints/
 .venv/
+.venv-3.13/
 tests/*
 results/lightning/*
 results/*.cbm

@@ -1,12 +1,21 @@
 """Сохраняем пару чекпойнтов победителя после фиксации результата в Optuna."""
 
+import os
 import re
+import stat
 
 
 def discard_pair(folder):
-    # Удаляем только файлы, созданные двумя ModelCheckpoint в этом запуске.
-    if not folder.is_dir() or folder.is_symlink() or folder.is_junction():
+    # lstat проверяет сам каталог, не переходя по символическим ссылкам.
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
         return
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    if os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return
+    # Удаляем только файлы, созданные двумя ModelCheckpoint в этом запуске.
     for path in folder.glob("epoch=*.ckpt"):
         if re.fullmatch(
             r"epoch=\d+-(?:last_epoch|(?:Recall@200|NDCG@10)=\d+\.\d{2})\.ckpt", path.name

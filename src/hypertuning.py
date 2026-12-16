@@ -117,25 +117,29 @@ def tune_dcn_v2(
 
 
 def tune_sasrec(
-    *, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, refit_final=True, device="cpu"
+    *, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, refit_final=True, device="cpu",
+    sample_users=SASRec.DEFAULT_SAMPLE_USERS,
 ):
     queries, personal, items, targets = snapshot(-DAY)
     truth = metrics.interactions(targets).sort_values(["user_id", "item_id"])
+    study_cache = {}
 
     def fit_trial(params, folder, report):
-        SASRec(k=200, epochs=epochs, device=device, **params).fit(
+        SASRec(k=200, epochs=epochs, device=device, sample_users=sample_users, **params).fit(
             personal,
             items,
             cutoff=-DAY,
             validation=queries,
             truth=truth,
+            _study_cache=study_cache,
             checkpoint_dir=folder,
             report=report,
         )
 
     def refit(params, count):
+        study_cache.clear()
         _, final_personal, final_items, _ = snapshot(0)
-        model = SASRec(k=200, epochs=count, device=device, **params).fit(
+        model = SASRec(k=200, epochs=count, device=device, sample_users=sample_users, **params).fit(
             final_personal, final_items, cutoff=0
         )
         return model.model.fit_trainer
@@ -143,7 +147,7 @@ def tune_sasrec(
     # Не перечитываем многогигабайтный лог ради идентификатора эксперимента.
     inputs = [Path("data/history.parquet").stat(), Path("data/catalog.parquet").stat()]
     key = [(s.st_size, s.st_mtime_ns) for s in inputs]
-    return run_study(
+    result = run_study(
         "sasrec",
         "Recall@200",
         SASREC_SPACE,
@@ -152,5 +156,9 @@ def tune_sasrec(
         out=out,
         trials=trials,
         epochs=epochs,
-        data_key=[device, -DAY, key, _data_key(truth)],
+        data_key=[device, -DAY, key, _data_key(truth), sample_users],
     )
+    if refit_final:
+        return result
+    params, checkpoint = result
+    return {**params, "sample_users": sample_users}, checkpoint

@@ -76,11 +76,11 @@ def _tune_classical(out, trials):
     return params
 
 
-def tune_generators(out, trials, epochs, *, device="cpu"):
+def tune_generators(out, trials, epochs, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS):
     params = _tune_classical(out, trials)
     params["sasrec"], validation_checkpoint = tune_sasrec(
         out=out, trials=trials or DEFAULT_BUDGET["sasrec"], epochs=epochs,
-        refit_final=False, device=device,
+        refit_final=False, device=device, sample_users=sasrec_sample_users,
     )
     return params, validation_checkpoint
 

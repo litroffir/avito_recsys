@@ -1,3 +1,5 @@
+# Python 3.13
+ipykernel==7.4.0
 polars==2.2.0
 optuna==5.1.0
 SQLAlchemy==2.0.40

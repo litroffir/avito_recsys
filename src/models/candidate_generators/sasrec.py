@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 from pytorch_lightning import Trainer
+from tqdm.auto import tqdm
 
 from src.data import GROUP
 from src.metrics import RECALL_K
@@ -33,10 +34,18 @@ def _device_params(device, epochs=None):
 
 
 class SASRec(HistoryGenerator):
-    def __init__(self, k=100, session_max_len=50, n_factors=64, epochs=5, device="cpu", **params):
+    DEFAULT_SAMPLE_USERS = 50_000
+
+    def __init__(
+        self, k=100, session_max_len=50, n_factors=64, epochs=5, device="cpu",
+        sample_users=DEFAULT_SAMPLE_USERS, **params,
+    ):
         super().__init__(k)
         if session_max_len < 2:
             raise ValueError("Для SASRec нужны хотя бы две позиции.")
+        if sample_users < 0:
+            raise ValueError("Лимит покупателей SASRec не может быть отрицательным.")
+        self.sample_users = sample_users
         self.session_max_len = session_max_len
         self.params = {
             "session_max_len": session_max_len,
@@ -64,12 +73,45 @@ class SASRec(HistoryGenerator):
         )
         return Dataset.construct(interactions_df=interactions)
 
-    def _fit(self, events, *, validation=None, truth=None, checkpoint_dir=None, report=None):
+    def _training_log(self, events):
+        if self.sample_users:
+            # Отбираем целые последовательности до сортировки многомиллионного лога.
+            # Хеш с фиксированным seed не зависит от порядка строк в Parquet.
+            users = (
+                events.group_by("user_id").len()
+                .filter(pl.col("len") >= 2)
+                .sort([pl.col("user_id").hash(seed=42), "user_id"])
+                .head(self.sample_users)
+                .select("user_id")
+                .collect(engine="streaming")
+            )
+            if users.is_empty():
+                raise ValueError("Для SASRec нужны покупатели хотя бы с двумя событиями.")
+            events = events.join(users.lazy(), on="user_id", how="semi")
+        return events.sort(["user_id", "ts", "item_id"]).collect(engine="streaming")
+
+    def _query_events(self, events):
+        return events.join(self._personal.lazy().select("user_id"), on="user_id", how="semi")
+
+    def _fit(
+        self, events, *, validation=None, truth=None, checkpoint_dir=None, report=None,
+        _study_cache=None,
+    ):
         check_validation(validation, truth)
         # Импортируем нейросетевую часть RecTools только при обучении SASRec.
         from rectools.models.nn.transformers.sasrec import SASRecModel
 
-        log = events.sort(["user_id", "ts", "item_id"]).collect(engine="streaming")
+        # Кэш принадлежит одному подбору на фиксированном срезе. Полный лог не кэшируем.
+        if _study_cache is not None and self.sample_users:
+            if not _study_cache:
+                _study_cache["train"] = self._training_log(events)
+                _study_cache["queries"] = self._query_events(events).collect(engine="streaming")
+            log = _study_cache["train"]
+            query_events = _study_cache["queries"].lazy()
+        else:
+            log = self._training_log(events)
+            query_events = self._query_events(events if self.sample_users else log.lazy())
+        print(f"SASRec | обучение: {log['user_id'].n_unique():,} покупателей, {log.height:,} событий")
         dataset = self._dataset(
             log["user_id"].to_numpy(), log["item_id"].to_numpy(), log["ts"].to_numpy()
         )
@@ -78,7 +120,7 @@ class SASRec(HistoryGenerator):
         self.model._trainer.callbacks.append(TrainingProgress("SASRec"))
         if validation is None:
             self.model.fit(dataset)
-            self._prepare_inference(log)
+            self._prepare_inference(query_events)
             return
 
         # RecTools разрешает recommend только после fit. Для оценки используем
@@ -88,7 +130,7 @@ class SASRec(HistoryGenerator):
         def predict_validation():
             nonlocal evaluator
             if evaluator is None:
-                self._prepare_inference(log)
+                self._prepare_inference(query_events)
                 evaluator = copy(self)
                 evaluator.k = RECALL_K
                 evaluator._fitted = True
@@ -96,7 +138,12 @@ class SASRec(HistoryGenerator):
             self.model.recommend_torch_device = str(self.model.lightning_model.device)
             self.model.is_fitted = True
             try:
-                return evaluator.predict(validation)
+                epoch = self.model.lightning_model.current_epoch + 1
+                with tqdm(
+                    total=validation.height, desc=f"SASRec | валидация | эпоха {epoch}",
+                    unit="запрос", dynamic_ncols=True, mininterval=0.5,
+                ) as bar:
+                    return evaluator.predict(validation, progress=bar.update)
             finally:
                 self.model.is_fitted = False
                 self.model.recommend_torch_device = device
@@ -137,36 +184,33 @@ class SASRec(HistoryGenerator):
         generator._personal, generator._items = personal, items
         if history is None:
             history = pl.scan_parquet("data/history.parquet")
-        log = (
+        events = (
             history.lazy()
             .filter(pl.col("event_time_offset_us") < cutoff)
             .select("user_id", "item_id", ts="event_time_offset_us")
-            .join(personal.lazy().select("user_id"), on="user_id", how="semi")
-            .sort(["user_id", "ts", "item_id"])
-            .collect(engine="streaming")
         )
-        generator._prepare_inference(log)
+        generator._prepare_inference(generator._query_events(events))
         generator._fitted = True
         return generator
 
-    def _prepare_inference(self, log):
+    def _prepare_inference(self, events):
         # RecTools может исключить короткие последовательности при обучении.
         # Оставляем в выдаче только объявления с известными модели эмбеддингами.
         known = np.asarray(self.model.data_preparator.get_known_item_ids(), dtype=np.int64)
-        known_ids = pl.DataFrame({"item_id": known}).cast({"item_id": log.schema["item_id"]})
+        known_ids = pl.DataFrame({"item_id": known}).cast({"item_id": self._items.schema["item_id"]})
         self._catalog = (
             self._items.select(*GROUP, "item_id")
             .join(known_ids, on="item_id", how="semi")
             .partition_by(GROUP, as_dict=True)
         )
         self._known = pd.Index(known)
+        # История запроса нужна и для покупателей вне обучающей выборки.
         recent = (
-            log.join(
-                self._personal.select("user_id"), on="user_id", how="semi", maintain_order="left"
-            )
-            .join(known_ids, on="item_id", how="semi", maintain_order="left")
+            events.join(known_ids.lazy(), on="item_id", how="semi")
+            .sort(["user_id", "ts", "item_id"])
             .group_by("user_id")
             .agg(pl.col("item_id").tail(self.session_max_len))
+            .collect(engine="streaming")
         )
         self._sessions = dict(recent.iter_rows())
 
