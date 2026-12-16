@@ -1,0 +1,18 @@
+best_trial: 3
+features:
+- views
+- fav
+- hours
+- pop
+- messages
+- local_match
+n_trials: 6
+ranker:
+  allow_writing_files: false
+  depth: 5
+  iterations: 120
+  l2_leaf_reg: 7.942929763353287
+  learning_rate: 0.16548405933935917
+  loss_function: YetiRank:permutations=2
+  random_seed: 42
+  verbose: false

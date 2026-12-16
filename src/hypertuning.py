@@ -1,0 +1,148 @@
+"""Пространства поиска и обучение на временных срезах."""
+
+import hashlib
+from pathlib import Path
+
+import optuna
+import pandas as pd
+
+from src import metrics
+from src.data import DAY, snapshot
+from src.models import DCNV2, CatBoostRanker, SASRec
+from src.training.tuning import run_study
+
+DEFAULT_TRIALS = {"catboost": 30, "sasrec": 20, "dcn_v2": 30}
+LR = {"low": 1e-5, "high": 1e-2, "log": True}
+SASREC_SPACE = {
+    "session_max_len": [20, 50, 100, 200],
+    "n_factors": [32, 64, 128, 256],
+    "n_heads": [2, 4, 8],
+    "n_blocks": [1, 2, 3, 4],
+    "dropout_rate": {"low": 0.1, "high": 0.5},
+    "lr": LR,
+    "batch_size": [128, 256, 512],
+    "n_negatives": [1, 3, 5, 10],
+}
+DCN_SPACE = {
+    "hidden_dims": ["64,32", "128,64", "128,64,32", "256,128,64"],
+    "cross_layers": [1, 2, 3, 4, 5],
+    "dropout": {"low": 0.0, "high": 0.5},
+    "lr": LR,
+    "weight_decay": {"low": 1e-6, "high": 1e-2, "log": True},
+    "batch_size": [512, 1024, 2048, 4096],
+    "pos_weight": [1, 5, 10, 25, 50],
+}
+
+
+def tune_catboost(train, validation, truth, trials=DEFAULT_TRIALS["catboost"], *, features=None):
+    """Вернуть исследование Optuna и лучшую модель, обученную только на первом срезе."""
+    if trials < 1:
+        raise ValueError("Нужно хотя бы одно испытание Optuna.")
+    best_model = None
+    best_score = -1
+
+    def objective(trial):
+        nonlocal best_model, best_score
+        model = CatBoostRanker(
+            features=features,
+            depth=trial.suggest_int("depth", 4, 7),
+            iterations=trial.suggest_int("iterations", 40, 1300),
+            learning_rate=trial.suggest_float("learning_rate", 0.03, 0.2, log=True),
+            l2_leaf_reg=trial.suggest_float("l2_leaf_reg", 1, 10),
+        ).fit(train)
+        ranked = model.predict(validation)
+        score = metrics.ndcg10(metrics.recommendations(ranked), truth)
+        if score > best_score:
+            best_model, best_score = model, score
+        return score
+
+    sampler = optuna.samplers.TPESampler(seed=42, n_startup_trials=3)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.optimize(objective, n_trials=trials)
+    return study, best_model
+
+
+def _data_key(*frames):
+    digest = hashlib.sha256()
+    for frame in frames:
+        digest.update(str(frame.shape).encode())
+        digest.update(pd.util.hash_pandas_object(frame, index=False).to_numpy().tobytes())
+    return digest.hexdigest()
+
+
+def tune_dcn_v2(
+    train, validation, truth, *, out="results", trials=DEFAULT_TRIALS["dcn_v2"], epochs=30,
+    features=None,
+):
+    def build(params):
+        options = dict(params)
+        dims = tuple(map(int, options.pop("hidden_dims").split(",")))
+        model = DCNV2(dims, options.pop("cross_layers"), options.pop("dropout"), features=features)
+        return model, options
+
+    def fit_trial(params, folder, report):
+        model, options = build(params)
+        model.fit(
+            train,
+            validation=validation,
+            truth=truth,
+            epochs=epochs,
+            checkpoint_dir=folder,
+            report=report,
+            **options,
+        )
+
+    def refit(params, count):
+        model, options = build(params)
+        # DCN обучается по отдельным парам, идентификатор запроса не является признаком.
+        rows = pd.concat([train, validation], ignore_index=True)
+        model.fit(rows, epochs=count, **options)
+        return model.trainer
+
+    return run_study(
+        "dcn_v2",
+        "NDCG@10",
+        DCN_SPACE,
+        fit_trial,
+        refit,
+        out=out,
+        trials=trials,
+        epochs=epochs,
+        data_key=[features, _data_key(train, validation, truth.sort_values(["user_id", "item_id"]))],
+    )
+
+
+def tune_sasrec(*, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, refit_final=True):
+    queries, personal, items, targets = snapshot(-DAY)
+    truth = metrics.interactions(targets).sort_values(["user_id", "item_id"])
+
+    def fit_trial(params, folder, report):
+        SASRec(k=200, epochs=epochs, **params).fit(
+            personal,
+            items,
+            cutoff=-DAY,
+            validation=queries,
+            truth=truth,
+            checkpoint_dir=folder,
+            report=report,
+        )
+
+    def refit(params, count):
+        _, final_personal, final_items, _ = snapshot(0)
+        model = SASRec(k=200, epochs=count, **params).fit(final_personal, final_items, cutoff=0)
+        return model.model.fit_trainer
+
+    # Не перечитываем многогигабайтный лог ради идентификатора эксперимента.
+    inputs = [Path("data/history.parquet").stat(), Path("data/catalog.parquet").stat()]
+    key = [(s.st_size, s.st_mtime_ns) for s in inputs]
+    return run_study(
+        "sasrec",
+        "Recall@200",
+        SASREC_SPACE,
+        fit_trial,
+        refit if refit_final else None,
+        out=out,
+        trials=trials,
+        epochs=epochs,
+        data_key=[-DAY, key, _data_key(truth)],
+    )
