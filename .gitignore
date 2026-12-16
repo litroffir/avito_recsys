@@ -7,5 +7,3 @@ __pycache__/
 /results/*
 !/results/answer.csv
 !/results/answer_extra.csv
-!/results/metrics.csv
-!/results/trials.csv
