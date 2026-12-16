@@ -3,8 +3,12 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-version=$(<.python-version)
-env_dir="$PWD/.venv"
+version=$(tr -d '[:space:]' < .python-version)
+env_dir="${AVITO_ENV_DIR:-$PWD/.venv}"
+if [[ "$env_dir" != /* || ! "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "Проверьте версию в .python-version и абсолютный путь AVITO_ENV_DIR." >&2
+    exit 1
+fi
 kernel="avito-recsys"
 
 # Не подмешиваем пакеты общего окружения JupyterHub.
@@ -12,20 +16,27 @@ unset PYTHONPATH PYTHONHOME PIP_USER PIP_TARGET PIP_PREFIX
 export PYTHONNOUSERSITE=1
 
 matches_python() {
-    "$1" -I -c 'import sys; sys.exit(f"{sys.version_info.major}.{sys.version_info.minor}" != sys.argv[1])' "$version" 2>/dev/null
+    local actual
+    actual=$("$1" -I -S -c 'import sys; print("%d.%d" % sys.version_info[:2])') || return 1
+    if [[ "${actual%$'\r'}" != "$version" ]]; then
+        echo "$1 сообщает версию $actual, требуется $version." >&2
+        return 1
+    fi
 }
 
 # Не перезаписываем среду, созданную под другую версию Python.
-if [[ -e "$env_dir" ]] && ! matches_python "$env_dir/bin/python"; then
-    env_dir="$PWD/.venv-$version"
-    echo "Сохраняю прежнюю .venv и использую $env_dir"
+if [[ -e "$env_dir" && ! -f "$env_dir/conda-meta/history" ]] && ! matches_python "$env_dir/bin/python"; then
+    env_dir="$env_dir-$version"
+    echo "Сохраняю прежнюю среду и использую $env_dir"
+elif [[ -d "$env_dir/conda-meta" && ! -f "$env_dir/bin/python$version" ]]; then
+    env_dir="$env_dir-$version"
 fi
 
 if [[ ! -e "$env_dir" ]]; then
     echo "Создаю окружение Python $version в $env_dir"
-    if matches_python "python$version"; then
+    if command -v "python$version" >/dev/null && matches_python "python$version"; then
         "python$version" -m venv "$env_dir"
-    elif matches_python python3; then
+    elif command -v python3 >/dev/null && matches_python python3; then
         python3 -m venv "$env_dir"
     elif command -v uv >/dev/null; then
         uv venv --python "$version" --seed "$env_dir"
@@ -35,12 +46,6 @@ if [[ ! -e "$env_dir" ]]; then
         echo "Для создания окружения нужен Python $version, uv или Conda." >&2
         exit 1
     fi
-fi
-
-python="$env_dir/bin/python"
-if ! matches_python "$python"; then
-    echo "В $env_dir нет рабочего Python $version. Существующие файлы сохранены." >&2
-    exit 1
 fi
 
 if [[ -f "$env_dir/pyvenv.cfg" && -f "$env_dir/bin/activate" ]]; then
@@ -53,6 +58,15 @@ else
     exit 1
 fi
 
+python="$env_dir/bin/python"
+if [[ -x "$env_dir/bin/python$version" ]]; then
+    python="$env_dir/bin/python$version"
+fi
+if ! matches_python "$python"; then
+    echo "Не удалось проверить $python. Существующие файлы сохранены." >&2
+    echo 'При Permission denied попробуйте AVITO_ENV_DIR="$HOME/.venvs/avito-recsys" bash avito.sh --setup-only' >&2
+    exit 1
+fi
 "$python" -c 'import sys; print("Python", sys.version.split()[0], sys.executable)'
 
 echo "Устанавливаю зависимости проекта и ipykernel"
