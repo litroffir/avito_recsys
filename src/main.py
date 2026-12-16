@@ -7,11 +7,13 @@ from pathlib import Path
 
 import pandas as pd
 import polars as pl
+import torch
+from catboost.utils import get_gpu_device_count
 from pytorch_lightning.loggers import CSVLogger
 from pytorch_lightning.plugins.io import TorchCheckpointIO
 
 from src import metrics
-from src.candidates import FEATURES, candidate_batches, ensemble_fold, tune_generators
+from src.candidates import FEATURES, SOURCES, candidate_batches, ensemble_fold, tune_generators
 from src.data import DAY, snapshot
 from src.hypertuning import DEFAULT_TRIALS, tune_catboost, tune_dcn_v2, tune_sasrec
 from src.models import DCNV2, CatBoostRanker, SASRec, TopPersonal
@@ -36,15 +38,17 @@ def build_fold(cutoff):
     return rows, truth, items["item_id"].to_numpy()
 
 
-def predict_test(ranker=None, *, sasrec_checkpoint=None, params=None, out=OUT, restore=False):
+def predict_test(
+    ranker=None, *, sasrec_checkpoint=None, params=None, out=OUT, restore=False, device="cpu"
+):
     """Один проход по расширенной выборке для обоих файлов ответа."""
     queries, personal, items, _ = snapshot(0)
     if params is not None:
         batches = candidate_batches(
-            (queries, personal, items, None), 0, params, out, restore=restore
+            (queries, personal, items, None), 0, params, out, restore=restore, device=device
         )
     elif sasrec_checkpoint is not None:
-        generator = SASRec.load(sasrec_checkpoint, personal, items, cutoff=0, k=10)
+        generator = SASRec.load(sasrec_checkpoint, personal, items, cutoff=0, k=10, device=device)
         batches = generator.predict_batches(queries)
     else:
         batches = TopPersonal().fit(personal, items).predict_batches(queries)
@@ -105,12 +109,12 @@ def save_artifacts(ranker, study, report, out):
     return checkpoint
 
 
-def load_ranker(path):
+def load_ranker(path, *, device="cpu"):
     """Восстановить финальный ранкер из чекпойнта Lightning."""
     state = TorchCheckpointIO().load_checkpoint(path, map_location="cpu", weights_only=True)
     if state["features"] not in (CatBoostRanker.FEATURES, FEATURES):
         raise ValueError("Набор или порядок признаков отличается от сохранённой модели.")
-    ranker = CatBoostRanker(features=state["features"], **state["best_params"])
+    ranker = CatBoostRanker(device=device, features=state["features"], **state["best_params"])
     ranker.model.load_model(blob=state["catboost_cbm"])
     return ranker
 
@@ -127,47 +131,66 @@ def save_answers(predictions, out=OUT):
                 writer.writerow([request_id, predictions[request_id]])
 
 
-def fit_catboost(train, validation, truth, trials, out, *, features=None):
-    study, _ = tune_catboost(train, validation, truth, trials=trials, features=features)
+def fit_catboost(train, validation, truth, trials, out, *, features=None, device="cpu"):
+    study, _ = tune_catboost(
+        train, validation, truth, trials=trials, features=features, device=device
+    )
     report = pd.DataFrame({"NDCG": [study.best_value]}, index=["CatBoost@10"])
     print(report.to_string())
 
     # Только после оценки разрешаем модели увидеть разметку валидационного среза.
-    final_model = CatBoostRanker(features=features, **study.best_params).refit(train, validation)
+    final_model = CatBoostRanker(features=features, device=device, **study.best_params)
+    final_model.refit(train, validation)
     return save_artifacts(final_model, study, report, out)
 
 
-def train_pipeline(trials, out):
+def train_pipeline(trials, out, *, device="cpu"):
     train = build_fold(-2 * DAY)[0]
     validation, truth, _ = build_fold(-DAY)
-    return fit_catboost(train, validation, truth, trials, out)
+    return fit_catboost(train, validation, truth, trials, out, device=device)
 
 
-def train_ensemble(ranker, trials, epochs, out):
-    params, sasrec_validation = tune_generators(out, trials, epochs)
-    train, _ = ensemble_fold(-2 * DAY, params, out)
-    validation, truth = ensemble_fold(-DAY, params, out, sasrec_checkpoint=sasrec_validation)
+def train_ensemble(ranker, trials, epochs, out, *, device="cpu"):
+    params, sasrec_validation = tune_generators(out, trials, epochs, device=device)
+    train, _ = ensemble_fold(-2 * DAY, params, out, device=device)
+    validation, truth = ensemble_fold(
+        -DAY, params, out, sasrec_checkpoint=sasrec_validation, device=device
+    )
     if ranker == "dcn":
         checkpoint = tune_dcn_v2(
             train, validation, truth, out=out, trials=trials or DEFAULT_TRIALS["dcn_v2"],
-            epochs=epochs, features=FEATURES,
+            epochs=epochs, features=FEATURES, device=device,
         )
     else:
         checkpoint = fit_catboost(
-            train, validation, truth, trials or DEFAULT_TRIALS["catboost"], out, features=FEATURES
+            train, validation, truth, trials or DEFAULT_TRIALS["catboost"], out,
+            features=FEATURES, device=device,
         )
     return params, checkpoint
 
 
-def _ranker(path, kind):
+def _ranker(path, kind, device):
     if kind == "dcn":
-        return DCNV2.load_from_checkpoint(path, map_location="cpu", weights_only=True)
-    return load_ranker(path)
+        return DCNV2.load_from_checkpoint(path, map_location="cpu", weights_only=True).to(device)
+    return load_ranker(path, device=device)
+
+
+def _check_device(device, *, neural, catboost, training):
+    if device == "cpu":
+        return
+    if device != "cuda":
+        raise ValueError("Устройство должно быть cpu или cuda.")
+    if neural and not torch.cuda.is_available():
+        raise RuntimeError("CUDA недоступна в PyTorch. Проверьте драйвер, сборку torch или задайте --device cpu.")
+    if catboost and get_gpu_device_count() < 1:
+        raise RuntimeError("CatBoost не видит GPU. Проверьте драйвер или задайте --device cpu.")
+    if catboost and training:
+        print("На CUDA CatBoost использует YetiRank Classic. Метрика подбора — NDCG@10.")
 
 
 def main(
     trials=None, checkpoint=None, *, model=None, out=OUT, epochs=30,
-    run_baseline=False, ranker=None,
+    run_baseline=False, ranker=None, device="cpu",
 ):
     out = Path(out)
     if epochs < 1 or (trials is not None and trials < 1):
@@ -182,20 +205,28 @@ def main(
     if checkpoint is not None and Path(checkpoint).suffix == ".json":
         manifest = Path(checkpoint)
         config = json.loads(manifest.read_text(encoding="utf8"))
+        if set(config["generators"]) != set(SOURCES):
+            raise ValueError(
+                "Состав генераторов изменился. Переобучите пайплайн без --checkpoint."
+            )
         if model or (ranker and ranker != config["ranker"]):
             raise ValueError("Выбранная модель не совпадает с сохранённым пайплайном.")
-        fitted = _ranker(manifest.parent / config["checkpoint"], config["ranker"])
+        _check_device(device, neural=True, catboost=config["ranker"] == "catboost", training=False)
+        fitted = _ranker(manifest.parent / config["checkpoint"], config["ranker"], device)
         predictions = predict_test(
-            fitted, params=config["generators"], out=manifest.parent, restore=True
+            fitted, params=config["generators"], out=manifest.parent, restore=True, device=device
         )
         save_answers(predictions, out)
         return
 
     if not run_baseline and model is None and checkpoint is None:
         ranker = ranker or "catboost"
+        _check_device(device, neural=True, catboost=ranker == "catboost", training=True)
         folder = out / "ensemble"
-        params, path = train_ensemble(ranker, trials, epochs, folder)
-        predictions = predict_test(_ranker(path, ranker), params=params, out=folder)
+        params, path = train_ensemble(ranker, trials, epochs, folder, device=device)
+        predictions = predict_test(
+            _ranker(path, ranker, device), params=params, out=folder, device=device
+        )
         config = {
             "ranker": ranker,
             "checkpoint": path.relative_to(folder).as_posix(),
@@ -209,30 +240,33 @@ def main(
 
     # Обратная совместимость для одиночных моделей и старых .ckpt.
     model = model or ("dcn_v2" if ranker == "dcn" else "catboost")
+    _check_device(
+        device, neural=model != "catboost", catboost=model == "catboost", training=checkpoint is None
+    )
     if trials is None:
         trials = DEFAULT_TRIALS[model]
     answers = out if model == "catboost" else out / model
     if checkpoint is None:
         if model == "sasrec":
-            checkpoint = tune_sasrec(out=out, trials=trials, epochs=epochs)
+            checkpoint = tune_sasrec(out=out, trials=trials, epochs=epochs, device=device)
         elif model == "dcn_v2":
             train = build_fold(-2 * DAY)[0]
             validation, truth, _ = build_fold(-DAY)
             checkpoint = tune_dcn_v2(
-                train, validation, truth, out=out, trials=trials, epochs=epochs
+                train, validation, truth, out=out, trials=trials, epochs=epochs, device=device
             )
         else:
-            checkpoint = train_pipeline(trials, out)
+            checkpoint = train_pipeline(trials, out, device=device)
         if model != "catboost":
             answers = checkpoint.parent
     print("Прогноз из чекпойнта", checkpoint)
     if model == "sasrec":
-        predictions = predict_test(sasrec_checkpoint=checkpoint)
+        predictions = predict_test(sasrec_checkpoint=checkpoint, device=device)
     else:
-        fitted = _ranker(checkpoint, "dcn" if model == "dcn_v2" else "catboost")
+        fitted = _ranker(checkpoint, "dcn" if model == "dcn_v2" else "catboost", device)
         if list(fitted.FEATURES) != CatBoostRanker.FEATURES:
             raise ValueError("Для полного пайплайна передайте --checkpoint с путём к pipeline.json.")
-        predictions = predict_test(fitted)
+        predictions = predict_test(fitted, device=device)
     save_answers(predictions, answers)
 
 
@@ -246,6 +280,8 @@ def parse_args(argv=None):
     choice.add_argument("--ranker", "-ranker", choices=["catboost", "dcn"],
                         help="Ранкер полного пайплайна (по умолчанию catboost)")
     choice.add_argument("--model", choices=DEFAULT_TRIALS, help="Старый запуск одной модели")
+    parser.add_argument("--device", "-device", choices=["cpu", "cuda"], default="cpu",
+                        help="Устройство для CatBoost, DCN-V2 и SASRec (по умолчанию cpu)")
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--epochs", type=int, default=30, help="Лимит эпох нейросети")
     mode = parser.add_mutually_exclusive_group()

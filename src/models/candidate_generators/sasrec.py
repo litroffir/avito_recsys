@@ -5,6 +5,7 @@ from copy import copy
 import numpy as np
 import pandas as pd
 import polars as pl
+from pytorch_lightning import Trainer
 
 from src.data import GROUP
 from src.metrics import RECALL_K
@@ -13,8 +14,26 @@ from src.training.callbacks import check_validation, training_callbacks
 from .base import HistoryGenerator
 
 
+def _device_params(device, epochs=None):
+    # RecTools создаёт Trainer и при загрузке. Переопределяем устройство в обоих случаях.
+    return {
+        "recommend_torch_device": device,
+        "get_trainer_func": Trainer,
+        "get_trainer_func_kwargs": {
+            "accelerator": device,
+            "devices": 1,
+            "max_epochs": epochs,
+            "min_epochs": epochs,
+            "logger": False,
+            "enable_checkpointing": False,
+            "enable_progress_bar": False,
+            "enable_model_summary": False,
+        },
+    }
+
+
 class SASRec(HistoryGenerator):
-    def __init__(self, k=100, session_max_len=50, n_factors=64, epochs=5, **params):
+    def __init__(self, k=100, session_max_len=50, n_factors=64, epochs=5, device="cpu", **params):
         super().__init__(k)
         if session_max_len < 2:
             raise ValueError("Для SASRec нужны хотя бы две позиции.")
@@ -27,6 +46,7 @@ class SASRec(HistoryGenerator):
             "n_blocks": 2,
             "loss": "BCE",
             "n_negatives": 1,
+            **_device_params(device, epochs),
             **params,
         }
 
@@ -91,7 +111,7 @@ class SASRec(HistoryGenerator):
                 callbacks.remove(callback)
 
     @classmethod
-    def load(cls, path, personal, items, *, cutoff, history=None, k=100):
+    def load(cls, path, personal, items, *, cutoff, history=None, k=100, device="cpu"):
         """Загрузить свой чекпойнт RecTools и собрать сессии из прошлого среза."""
         import torch
         from rectools.models.nn.transformers.sasrec import SASRecModel
@@ -107,8 +127,10 @@ class SASRec(HistoryGenerator):
                 np.dtypes.ObjectDType,
             ]
         ):
-            model = SASRecModel.load_from_checkpoint(path, map_location="cpu")
-        generator = cls(k=k, session_max_len=model.session_max_len)
+            model = SASRecModel.load_from_checkpoint(
+                path, map_location="cpu", model_params_update=_device_params(device)
+            )
+        generator = cls(k=k, session_max_len=model.session_max_len, device=device)
         generator.model = model
         generator._personal, generator._items = personal, items
         if history is None:

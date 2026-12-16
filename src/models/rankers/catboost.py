@@ -3,6 +3,7 @@
 from typing import ClassVar
 
 import pandas as pd
+from catboost import CatBoost
 from catboost import CatBoostRanker as NativeRanker
 
 
@@ -11,10 +12,16 @@ class CatBoostRanker:
 
     FEATURES: ClassVar[list[str]] = ["views", "fav", "hours", "pop", "messages", "local_match"]
 
-    def __init__(self, *, features=None, **params):
+    def __init__(self, *, features=None, device="cpu", **params):
         self.FEATURES = list(features or self.FEATURES)
+        self.task_type = "GPU" if device == "cuda" else "CPU"
         defaults = {
-            "loss_function": "YetiRank:mode=NDCG;top=10;dcg_denominator=LogPosition;permutations=5",
+            "task_type": self.task_type,
+            # В CatBoost режим YetiRank NDCG поддерживается только на CPU.
+            "loss_function": (
+                "YetiRank:permutations=5" if device == "cuda" else
+                "YetiRank:mode=NDCG;top=10;dcg_denominator=LogPosition;permutations=5"
+            ),
             "random_seed": 42,
             "allow_writing_files": False,
             "verbose": False,
@@ -37,7 +44,8 @@ class CatBoostRanker:
         if candidates.empty:
             return candidates[["q", "item_id", "pos"]].copy()
 
-        scores = self.model.predict(candidates[self.FEATURES])
+        # У CatBoostRanker.predict нет task_type, у базового метода он есть.
+        scores = CatBoost.predict(self.model, candidates[self.FEATURES], task_type=self.task_type)
         # При равных оценках сохраняем порядок генератора.
         ranked = candidates[["q", "item_id"]].assign(score=scores)
         ranked = ranked.sort_values("score", ascending=False, kind="stable")
@@ -54,8 +62,8 @@ class CatBoostRanker:
         self.model.save_model(str(path))
 
     @classmethod
-    def load(cls, path):
-        ranker = cls()
+    def load(cls, path, *, device="cpu"):
+        ranker = cls(device=device)
         ranker.model.load_model(str(path))
         ranker.FEATURES = ranker.model.feature_names_
         return ranker

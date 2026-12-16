@@ -34,7 +34,9 @@ DCN_SPACE = {
 }
 
 
-def tune_catboost(train, validation, truth, trials=DEFAULT_TRIALS["catboost"], *, features=None):
+def tune_catboost(
+    train, validation, truth, trials=DEFAULT_TRIALS["catboost"], *, features=None, device="cpu"
+):
     """Вернуть исследование Optuna и лучшую модель, обученную только на первом срезе."""
     if trials < 1:
         raise ValueError("Нужно хотя бы одно испытание Optuna.")
@@ -45,6 +47,7 @@ def tune_catboost(train, validation, truth, trials=DEFAULT_TRIALS["catboost"], *
         nonlocal best_model, best_score
         model = CatBoostRanker(
             features=features,
+            device=device,
             depth=trial.suggest_int("depth", 4, 7),
             iterations=trial.suggest_int("iterations", 40, 1300),
             learning_rate=trial.suggest_float("learning_rate", 0.03, 0.2, log=True),
@@ -72,7 +75,7 @@ def _data_key(*frames):
 
 def tune_dcn_v2(
     train, validation, truth, *, out="results", trials=DEFAULT_TRIALS["dcn_v2"], epochs=30,
-    features=None,
+    features=None, device="cpu",
 ):
     def build(params):
         options = dict(params)
@@ -84,6 +87,7 @@ def tune_dcn_v2(
         model, options = build(params)
         model.fit(
             train,
+            device=device,
             validation=validation,
             truth=truth,
             epochs=epochs,
@@ -96,7 +100,7 @@ def tune_dcn_v2(
         model, options = build(params)
         # DCN обучается по отдельным парам, идентификатор запроса не является признаком.
         rows = pd.concat([train, validation], ignore_index=True)
-        model.fit(rows, epochs=count, **options)
+        model.fit(rows, epochs=count, device=device, **options)
         return model.trainer
 
     return run_study(
@@ -108,16 +112,18 @@ def tune_dcn_v2(
         out=out,
         trials=trials,
         epochs=epochs,
-        data_key=[features, _data_key(train, validation, truth.sort_values(["user_id", "item_id"]))],
+        data_key=[device, features, _data_key(train, validation, truth.sort_values(["user_id", "item_id"]))],
     )
 
 
-def tune_sasrec(*, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, refit_final=True):
+def tune_sasrec(
+    *, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, refit_final=True, device="cpu"
+):
     queries, personal, items, targets = snapshot(-DAY)
     truth = metrics.interactions(targets).sort_values(["user_id", "item_id"])
 
     def fit_trial(params, folder, report):
-        SASRec(k=200, epochs=epochs, **params).fit(
+        SASRec(k=200, epochs=epochs, device=device, **params).fit(
             personal,
             items,
             cutoff=-DAY,
@@ -129,7 +135,9 @@ def tune_sasrec(*, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, re
 
     def refit(params, count):
         _, final_personal, final_items, _ = snapshot(0)
-        model = SASRec(k=200, epochs=count, **params).fit(final_personal, final_items, cutoff=0)
+        model = SASRec(k=200, epochs=count, device=device, **params).fit(
+            final_personal, final_items, cutoff=0
+        )
         return model.model.fit_trainer
 
     # Не перечитываем многогигабайтный лог ради идентификатора эксперимента.
@@ -144,5 +152,5 @@ def tune_sasrec(*, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, re
         out=out,
         trials=trials,
         epochs=epochs,
-        data_key=[-DAY, key, _data_key(truth)],
+        data_key=[device, -DAY, key, _data_key(truth)],
     )

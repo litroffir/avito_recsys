@@ -45,7 +45,7 @@ class DCNV2(LightningModule):
 
     @staticmethod
     def _transform(x):
-        # У SASRec и RDLAE возможны оценки меньше -1.
+        # У SASRec возможны оценки меньше -1.
         return torch.sign(x) * torch.log1p(x.abs())
 
     def _features(self, rows):
@@ -88,6 +88,7 @@ class DCNV2(LightningModule):
         pos_weight=1.0,
         checkpoint_dir=None,
         report=None,
+        device="cpu",
     ):
         """Обучить на train, при наличии валидации вернуть лучшие веса по NDCG@10."""
         check_validation(validation, truth)
@@ -115,6 +116,7 @@ class DCNV2(LightningModule):
                 report,
             )
         trainer = Trainer(
+            accelerator=device,
             max_epochs=epochs,
             callbacks=callbacks,
             devices=1,
