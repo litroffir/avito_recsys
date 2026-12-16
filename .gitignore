@@ -3,6 +3,6 @@ __pycache__/
 .ipynb_checkpoints/
 .venv/
 /results/rdlae/
-/results/ensemble/
 tests/*
-tests/test_training.py
+results/lightning/*
+results/*.cbm
