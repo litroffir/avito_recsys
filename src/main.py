@@ -10,7 +10,9 @@ import torch
 from catboost.utils import get_gpu_device_count
 from pytorch_lightning.plugins.io import TorchCheckpointIO
 
-from src.candidates import FEATURES, SOURCES, build_fold, candidate_batches
+from src.candidates import (
+    CLASSICAL_FEATURES, FEATURES, build_fold, candidate_batches, features_for, sources_for,
+)
 from src.data import DAY, snapshot
 from src.models import DCNV2, CatBoostRanker, SASRec, TopPersonal
 from src.training.artifacts import save_catboost
@@ -58,7 +60,7 @@ def load_ranker(path, kind="catboost", *, device="cpu"):
     if kind == "dcn":
         return DCNV2.load_from_checkpoint(path, map_location="cpu", weights_only=True).to(device)
     state = TorchCheckpointIO().load_checkpoint(path, map_location="cpu", weights_only=True)
-    if state["features"] not in (CatBoostRanker.FEATURES, FEATURES):
+    if state["features"] not in (CatBoostRanker.FEATURES, FEATURES, CLASSICAL_FEATURES):
         raise ValueError("Набор или порядок признаков отличается от сохранённой модели.")
     ranker = CatBoostRanker(device=device, features=state["features"], **state["best_params"])
     ranker.model.load_model(blob=state["catboost_cbm"])
@@ -99,13 +101,13 @@ def train_ranker(model, train, validation, truth, trials, epochs, out, *, featur
 
 def train_ensemble(
     ranker, trials, epochs, out, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
-    no_sasrec_tuning=False,
+    no_sasrec_tuning=False, no_sasrec=False,
 ):
     # Срез за последние сутки общий для подбора генераторов и оценки ранкера.
     data = snapshot(-DAY)
     params, sasrec_validation = tune_generators(
         data, out, trials, epochs, device=device, sasrec_sample_users=sasrec_sample_users,
-        no_sasrec_tuning=no_sasrec_tuning,
+        no_sasrec_tuning=no_sasrec_tuning, no_sasrec=no_sasrec,
     )
     validation, truth = build_fold(
         -DAY, data=data, params=params, out=out, sasrec_checkpoint=sasrec_validation, device=device
@@ -114,7 +116,7 @@ def train_ensemble(
     train, _ = build_fold(-2 * DAY, params=params, out=out, device=device)
     checkpoint = train_ranker(
         "dcn_v2" if ranker == "dcn" else ranker, train, validation, truth, trials, epochs, out,
-        features=FEATURES, device=device,
+        features=features_for(sources_for(params)), device=device,
     )
     return params, checkpoint
 
@@ -135,7 +137,7 @@ def _check_device(device, *, neural, catboost, training):
 def main(
     trials=None, checkpoint=None, *, model=None, out=OUT, epochs=30,
     run_baseline=False, ranker=None, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
-    no_sasrec_tuning=False,
+    no_sasrec_tuning=False, no_sasrec=False,
 ):
     out = Path(out)
     if sasrec_sample_users < 0:
@@ -148,18 +150,22 @@ def main(
         raise ValueError("Бейзлайн обучает TopPersonal + CatBoost с нуля.")
     if model and ranker:
         raise ValueError("Используйте либо --model, либо --ranker.")
+    if no_sasrec and (model or run_baseline or no_sasrec_tuning):
+        raise ValueError("--no-sasrec применяется к ансамблю без --model, --run-baseline и --no-sasrec-tuning.")
 
     if checkpoint is not None and Path(checkpoint).suffix == ".json":
         manifest = Path(checkpoint)
         config = json.loads(manifest.read_text(encoding="utf8"))
-        if set(config["generators"]) != set(SOURCES):
-            raise ValueError(
-                "Состав генераторов изменился. Переобучите пайплайн без --checkpoint."
-            )
+        sources = sources_for(config["generators"])
+        if no_sasrec and "sasrec" in sources:
+            raise ValueError("Сохранённый пайплайн использует SASRec.")
         if model or (ranker and ranker != config["ranker"]):
             raise ValueError("Выбранная модель не совпадает с сохранённым пайплайном.")
-        _check_device(device, neural=True, catboost=config["ranker"] == "catboost", training=False)
+        _check_device(device, neural="sasrec" in sources or config["ranker"] == "dcn",
+                      catboost=config["ranker"] == "catboost", training=False)
         fitted = load_ranker(manifest.parent / config["checkpoint"], config["ranker"], device=device)
+        if list(fitted.FEATURES) != features_for(sources):
+            raise ValueError("Признаки ранкера не соответствуют генераторам в pipeline.json.")
         predictions = predict_test(
             fitted, params=config["generators"], out=manifest.parent, restore=True, device=device
         )
@@ -168,11 +174,12 @@ def main(
 
     if not run_baseline and model is None and checkpoint is None:
         ranker = ranker or "catboost"
-        _check_device(device, neural=True, catboost=ranker == "catboost", training=True)
+        _check_device(device, neural=not no_sasrec or ranker == "dcn",
+                      catboost=ranker == "catboost", training=True)
         folder = out / "ensemble"
         params, path = train_ensemble(
             ranker, trials, epochs, folder, device=device, sasrec_sample_users=sasrec_sample_users,
-            no_sasrec_tuning=no_sasrec_tuning,
+            no_sasrec_tuning=no_sasrec_tuning, no_sasrec=no_sasrec,
         )
         predictions = predict_test(
             load_ranker(path, ranker, device=device), params=params, out=folder, device=device
@@ -181,7 +188,7 @@ def main(
             "ranker": ranker,
             "checkpoint": path.relative_to(folder).as_posix(),
             "generators": params,
-            "sasrec_tuning": not no_sasrec_tuning,
+            "sasrec_tuning": not (no_sasrec or no_sasrec_tuning),
         }
         manifest = folder / "pipeline.json"
         manifest.write_text(json.dumps(config, indent=2), encoding="utf8")
@@ -234,6 +241,8 @@ def parse_args(argv=None):
                         help="Устройство для CatBoost, DCN-V2 и SASRec (по умолчанию cpu)")
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--epochs", type=int, default=30, help="Лимит эпох нейросети")
+    parser.add_argument("--no-sasrec", action="store_true",
+                        help="Использовать только TopPersonal и ItemKNN")
     parser.add_argument("--no-sasrec-tuning", action="store_true",
                         help="Обучить SASRec с базовыми параметрами без подбора Optuna")
     parser.add_argument(

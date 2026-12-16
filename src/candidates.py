@@ -14,20 +14,37 @@ from src.models import ItemKNN, SASRec, TopPersonal
 from src.models.rankers import BASE_FEATURES
 from src.training.artifacts import save_final
 
-SOURCES = ("top_personal", "item_knn", "sasrec")
+CLASSICAL_SOURCES = ("top_personal", "item_knn")
+SOURCES = (*CLASSICAL_SOURCES, "sasrec")
 KEY = ["q", "item_id"]
-FEATURES = [
-    *BASE_FEATURES,
-    *(f"{source}_rank" for source in SOURCES),
-    *(f"{source}_score" for source in SOURCES if source != "top_personal"),
-    "common_users",
-]
+
+
+def sources_for(params):
+    for sources in (SOURCES, CLASSICAL_SOURCES):
+        if set(params) == set(sources):
+            return sources
+    raise ValueError("Состав генераторов изменился. Переобучите пайплайн без --checkpoint.")
+
+
+def features_for(sources):
+    return [
+        *BASE_FEATURES,
+        *(f"{source}_rank" for source in sources),
+        *(f"{source}_score" for source in sources if source != "top_personal"),
+        "common_users",
+    ]
+
+
+FEATURES = features_for(SOURCES)
+CLASSICAL_FEATURES = features_for(CLASSICAL_SOURCES)
 
 
 def merge_candidates(frames):
     """Одна строка на пару. Нулевой ранг означает отсутствие в данном источнике."""
     parts = []
-    for source in SOURCES:
+    sources = sources_for(frames)
+    features = features_for(sources)
+    for source in sources:
         rows = frames[source]
         if rows.empty:
             continue
@@ -39,14 +56,14 @@ def merge_candidates(frames):
             keep.append("common_users")
         parts.append(rows[keep].rename(columns=columns))
     if not parts:
-        return pd.DataFrame(columns=[*KEY, *FEATURES, "pos"])
+        return pd.DataFrame(columns=[*KEY, *features, "pos"])
     # Сначала берём признаки пары из первого источника. Оценки остальных источников
     # присоединяем по ключу, не размножая одинаковые пары и не усредняя их ранги.
     base = pd.concat([part[[*KEY, *BASE_FEATURES]] for part in parts], ignore_index=True)
     base = base.drop_duplicates(KEY).set_index(KEY)
     for part in parts:
         base = base.join(part.drop(columns=BASE_FEATURES).set_index(KEY), validate="1:1")
-    rows = base.reindex(columns=FEATURES).fillna(0).reset_index()
+    rows = base.reindex(columns=features).fillna(0).reset_index()
     rows = rows.sort_values("q", kind="stable", ignore_index=True)
     rows["pos"] = rows.groupby("q", sort=False).cumcount() + 1
     return rows
@@ -80,13 +97,14 @@ def candidate_batches(
 ):
     """Последовательно выгружаем выдачи в Parquet, в памяти только одна модель."""
     queries, personal, items, _ = data
+    sources = sources_for(params)
     # TopPersonal разбивает по q, остальные по группе и q. Делаем границы одинаковыми.
     ordered = queries.sort([*GROUP, "q"]).rename({"q": "original_q"}).with_row_index("q", 1)
     original = ordered["original_q"].to_numpy()
     ordered = ordered.drop("original_q")
     with TemporaryDirectory(dir=out) as directory:
         folder = Path(directory)
-        for source in SOURCES:
+        for source in sources:
             print(f"Генерация {source}, T = {cutoff // DAY} сут.")
             model = _generator(
                 source, params, personal, items, cutoff, out, sasrec_checkpoint, restore, device
@@ -100,7 +118,7 @@ def candidate_batches(
 
         for index, _ in enumerate(ordered.iter_slices(batch_size)):
             frames = {}
-            for source in SOURCES:
+            for source in sources:
                 frame = pl.read_parquet(folder / f"{index}-{source}.parquet")
                 frames[source] = pd.DataFrame({col.name: col.to_numpy() for col in frame})
             merged = merge_candidates(frames)

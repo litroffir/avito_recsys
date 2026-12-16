@@ -157,6 +157,28 @@ class TrainingTest(unittest.TestCase):
                     self.assertEqual(len(set(ids)), 10)
                     self.assertFalse({"2", "3", "14"}.intersection(ids))
 
+    def test_classical_ensemble_and_replay_without_sasrec(self):
+        args = parse_args(["--no-sasrec", "--ranker", "catboost", "--device", "cpu", "--trials", "1"])
+        with (
+            patch.object(SASRec, "fit", side_effect=AssertionError("SASRec.fit")),
+            patch.object(SASRec, "load", side_effect=AssertionError("SASRec.load")),
+        ):
+            main(**vars(args))
+            folder = Path("results/ensemble")
+            manifest = folder / "pipeline.json"
+            config = json.loads(manifest.read_text())
+            self.assertEqual(set(config["generators"]), {"top_personal", "item_knn"})
+            self.assertFalse(config["sasrec_tuning"])
+            self.assertFalse((folder / "sasrec").exists())
+            ranker = CatBoostRanker.load(folder / "ranker.cbm")
+            self.assertEqual(ranker.FEATURES, [
+                *CatBoostRanker.FEATURES, "top_personal_rank", "item_knn_rank",
+                "item_knn_score", "common_users",
+            ])
+            main(checkpoint=manifest, out="replay")
+            for name in ("answer.csv", "answer_extra.csv"):
+                self.assertEqual(Path("results", name).read_bytes(), Path("replay", name).read_bytes())
+
     def test_ensemble_reuses_validation_snapshot_without_tuning(self):
         with patch("src.data.historical_queries", wraps=historical_queries) as prepare:
             main(trials=1, epochs=1, no_sasrec_tuning=True)

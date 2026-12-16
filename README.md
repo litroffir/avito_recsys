@@ -184,6 +184,14 @@ python -m src.main --ranker dcn --device cuda --out results/dcn_run
 
 По умолчанию используется CPU. Флаг `--device cuda` включает GPU для SASRec, DCN-V2 и CatBoost. TopPersonal и ItemKNN работают на CPU. На CPU CatBoost использует YetiRank в режиме NDCG с глубиной 10, на GPU — классический YetiRank. В обоих случаях критерий выбора ранкера одинаковый.
 
+### TopPersonal и ItemKNN без SASRec
+
+Флаг `--no-sasrec` полностью исключает SASRec из обучения и прогноза. CatBoost ранжирует кандидатов двух генераторов по 10 признакам. При повторном прогнозе состав генераторов берётся из `pipeline.json`.
+
+```bash
+python -m src.main --no-sasrec --ranker catboost --device cpu --out results/top_knn_cpu
+```
+
 ### Быстрое обучение SASRec
 
 Флаг `--no-sasrec-tuning` отключает Optuna только для SASRec. Модель использует базовые параметры (длина истории 50, размер эмбеддинга 64, два блока, две головы внимания и один негатив). Валидация и ранняя остановка по Recall@200 сохраняются. Лучшие веса до переобучения записываются в `sasrec/validation.ckpt`. В полном пайплайне ноутбук выбирает этот файл по `pipeline.json`.

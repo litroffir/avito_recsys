@@ -244,9 +244,11 @@ def _tune_classical(data, out, trials):
 
 def tune_generators(
     validation_data, out, trials, epochs, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
-    no_sasrec_tuning=False,
+    no_sasrec_tuning=False, no_sasrec=False,
 ):
     params = _tune_classical(validation_data, out, trials)
+    if no_sasrec:
+        return params, None
     params["sasrec"], validation_checkpoint = tune_sasrec(
         out=out, trials=trials or DEFAULT_BUDGET["sasrec"], epochs=epochs,
         refit_final=False, device=device, sample_users=sasrec_sample_users,
