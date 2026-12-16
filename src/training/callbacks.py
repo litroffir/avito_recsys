@@ -1,9 +1,51 @@
-"""Одна валидация за эпоху для Lightning, Optuna и чекпойнтов."""
+"""Прогресс обучения и одна валидация за эпоху для Lightning, Optuna и чекпойнтов."""
+
+import sys
 
 import torch
-from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
+from pytorch_lightning.callbacks import Callback, EarlyStopping, ModelCheckpoint
+from tqdm.auto import tqdm
 
 from src import metrics
+
+
+class TrainingProgress(Callback):
+    """Одна строка tqdm на эпоху в терминале и Jupyter."""
+
+    def __init__(self, model_name):
+        self.model_name = model_name
+        self.bar = None
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        if trainer.is_global_zero:
+            self.bar = tqdm(
+                total=trainer.num_training_batches,
+                desc=f"{self.model_name} | эпоха {trainer.current_epoch + 1}/{trainer.max_epochs}",
+                unit="batch",
+                dynamic_ncols=True,
+                mininterval=0.5,
+            )
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if self.bar is None:
+            return
+        # Не синхронизируем GPU с CPU ради вывода loss на каждом батче.
+        if batch_idx % 50 == 0 or batch_idx + 1 == self.bar.total:
+            loss = outputs.get("loss") if isinstance(outputs, dict) else outputs
+            if loss is not None:
+                self.bar.set_postfix(loss=f"{float(loss):.5f}", refresh=False)
+        self.bar.update()
+
+    def _close(self):
+        if self.bar is not None:
+            self.bar.close()
+            self.bar = None
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        self._close()
+
+    def on_exception(self, trainer, pl_module, exception):
+        self._close()
 
 
 def check_validation(validation, truth):
@@ -40,6 +82,11 @@ class NeuralEarlyStopping(EarlyStopping):
             score = evaluate(reco, self.truth)
         finally:
             pl_module.train()
+        if trainer.is_global_zero:
+            tqdm.write(
+                f"Валидация | эпоха {trainer.current_epoch + 1} | {self.metric} = {score:.5f}",
+                file=sys.stderr,
+            )
         value = torch.tensor(score, device=pl_module.device, dtype=torch.float64)
         pl_module.log(self.monitor, value, on_step=False, on_epoch=True, logger=False)
         if self.report is not None:

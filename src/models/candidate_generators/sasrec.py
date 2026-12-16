@@ -9,7 +9,7 @@ from pytorch_lightning import Trainer
 
 from src.data import GROUP
 from src.metrics import RECALL_K
-from src.training.callbacks import check_validation, training_callbacks
+from src.training.callbacks import TrainingProgress, check_validation, training_callbacks
 
 from .base import HistoryGenerator
 
@@ -74,6 +74,8 @@ class SASRec(HistoryGenerator):
             log["user_id"].to_numpy(), log["item_id"].to_numpy(), log["ts"].to_numpy()
         )
         self.model = SASRecModel(**self.params)
+        # RecTools копирует Trainer перед fit. В конфиг чекпойнта callback не попадает.
+        self.model._trainer.callbacks.append(TrainingProgress("SASRec"))
         if validation is None:
             self.model.fit(dataset)
             self._prepare_inference(log)

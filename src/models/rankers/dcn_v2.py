@@ -6,7 +6,7 @@ from pytorch_lightning import LightningModule, Trainer
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from src.training.callbacks import check_validation, training_callbacks
+from src.training.callbacks import TrainingProgress, check_validation, training_callbacks
 
 
 class DCNV2(LightningModule):
@@ -115,6 +115,7 @@ class DCNV2(LightningModule):
                 checkpoint_dir,
                 report,
             )
+        callbacks.append(TrainingProgress("DCN-V2"))
         trainer = Trainer(
             accelerator=device,
             max_epochs=epochs,

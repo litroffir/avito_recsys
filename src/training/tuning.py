@@ -1,17 +1,55 @@
-"""Последовательный подбор с возобновлением из Optuna SQLite."""
+"""Последовательный подбор с возобновлением из SQLite или журнала Optuna."""
 
 import hashlib
 import json
+import logging
 import math
+from contextlib import contextmanager
 from pathlib import Path
 
 import optuna
 from filelock import FileLock
 from optuna.trial import TrialState
 from pytorch_lightning import seed_everything
+from sqlalchemy.exc import ArgumentError
 
 from .checkpoints import retain_winner, save_final
 from .logging import export_trials
+
+LOG = logging.getLogger(__name__)
+
+
+@contextmanager
+def study_storage(folder):
+    """Сохраняем выбранный формат истории при возобновлении исследования."""
+    database = folder / "optuna.db"
+    journal = folder / "optuna.journal"
+    if not journal.exists() or database.exists():
+        try:
+            storage = optuna.storages.RDBStorage(f"sqlite:///{database.resolve().as_posix()}")
+        except ArgumentError as exc:
+            # SQLAlchemy может не распознать вложенный enum при импорте моделей Optuna.
+            if "Mapped[TrialValueType]" not in str(exc):
+                raise
+            if database.exists():
+                raise RuntimeError(
+                    f"Не удалось открыть {database}. Для продолжения подбора установите "
+                    "SQLAlchemy==2.0.40 в окружении проекта и перезапустите процесс. "
+                    "Для нового исследования выберите другой --out."
+                ) from exc
+            LOG.warning("SQLAlchemy не распознал TrialValueType. Сохраняем подбор в %s", journal)
+        else:
+            try:
+                yield storage
+            finally:
+                storage.remove_session()
+                storage.engine.dispose()
+            return
+
+    from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock, JournalStorage
+
+    path = str(journal.resolve())
+    yield JournalStorage(JournalFileBackend(path, lock_obj=JournalFileOpenLock(path)))
 
 
 def experiment_directory(out, model, signature):
@@ -35,10 +73,7 @@ def run_study(model, metric, space, train, refit, *, out, trials, epochs, data_k
     base.mkdir(exist_ok=True, parents=True)
     with FileLock(str(base / "study.lock"), timeout=0):
         folder = experiment_directory(out, model, signature)
-        storage = optuna.storages.RDBStorage(
-            f"sqlite:///{(folder / 'optuna.db').resolve().as_posix()}"
-        )
-        try:
+        with study_storage(folder) as storage:
             study = optuna.create_study(
                 study_name=model,
                 storage=storage,
@@ -66,9 +101,6 @@ def run_study(model, metric, space, train, refit, *, out, trials, epochs, data_k
             final = save_final(trainer, folder)
             study.set_user_attr("final_trial", best.number)
             return final
-        finally:
-            storage.remove_session()
-            storage.engine.dispose()
 
 
 def optimize(study, folder, metric, space, train, budget):

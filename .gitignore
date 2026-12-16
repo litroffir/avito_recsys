@@ -2,7 +2,6 @@ data/
 __pycache__/
 .ipynb_checkpoints/
 .venv/
-/results/rdlae/
 tests/*
 results/lightning/*
 results/*.cbm
