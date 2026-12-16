@@ -153,10 +153,12 @@ def train_pipeline(trials, out, *, device="cpu"):
 
 
 def train_ensemble(
-    ranker, trials, epochs, out, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS
+    ranker, trials, epochs, out, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
+    no_sasrec_tuning=False,
 ):
     params, sasrec_validation = tune_generators(
-        out, trials, epochs, device=device, sasrec_sample_users=sasrec_sample_users
+        out, trials, epochs, device=device, sasrec_sample_users=sasrec_sample_users,
+        no_sasrec_tuning=no_sasrec_tuning,
     )
     train, _ = ensemble_fold(-2 * DAY, params, out, device=device)
     validation, truth = ensemble_fold(
@@ -197,6 +199,7 @@ def _check_device(device, *, neural, catboost, training):
 def main(
     trials=None, checkpoint=None, *, model=None, out=OUT, epochs=30,
     run_baseline=False, ranker=None, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
+    no_sasrec_tuning=False,
 ):
     out = Path(out)
     if sasrec_sample_users < 0:
@@ -232,7 +235,8 @@ def main(
         _check_device(device, neural=True, catboost=ranker == "catboost", training=True)
         folder = out / "ensemble"
         params, path = train_ensemble(
-            ranker, trials, epochs, folder, device=device, sasrec_sample_users=sasrec_sample_users
+            ranker, trials, epochs, folder, device=device, sasrec_sample_users=sasrec_sample_users,
+            no_sasrec_tuning=no_sasrec_tuning,
         )
         predictions = predict_test(
             _ranker(path, ranker, device), params=params, out=folder, device=device
@@ -241,6 +245,7 @@ def main(
             "ranker": ranker,
             "checkpoint": path.relative_to(folder).as_posix(),
             "generators": params,
+            "sasrec_tuning": not no_sasrec_tuning,
         }
         manifest = folder / "pipeline.json"
         manifest.write_text(json.dumps(config, indent=2), encoding="utf8")
@@ -259,7 +264,8 @@ def main(
     if checkpoint is None:
         if model == "sasrec":
             checkpoint = tune_sasrec(
-                out=out, trials=trials, epochs=epochs, device=device, sample_users=sasrec_sample_users
+                out=out, trials=trials, epochs=epochs, device=device, sample_users=sasrec_sample_users,
+                tune=not no_sasrec_tuning,
             )
         elif model == "dcn_v2":
             train = build_fold(-2 * DAY)[0]
@@ -296,6 +302,8 @@ def parse_args(argv=None):
                         help="Устройство для CatBoost, DCN-V2 и SASRec (по умолчанию cpu)")
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--epochs", type=int, default=30, help="Лимит эпох нейросети")
+    parser.add_argument("--no-sasrec-tuning", action="store_true",
+                        help="Обучить SASRec с базовыми параметрами без подбора Optuna")
     parser.add_argument(
         "--sasrec-sample-users", type=int, default=SASRec.DEFAULT_SAMPLE_USERS,
         help="Лимит покупателей для обучения SASRec (по умолчанию %(default)s, 0 — все)",

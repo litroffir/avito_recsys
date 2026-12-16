@@ -2,13 +2,16 @@
 
 import hashlib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import optuna
 import pandas as pd
+from pytorch_lightning import seed_everything
 
 from src import metrics
 from src.data import DAY, snapshot
 from src.models import DCNV2, CatBoostRanker, SASRec
+from src.training.checkpoints import save_final
 from src.training.tuning import run_study
 
 DEFAULT_TRIALS = {"catboost": 30, "sasrec": 20, "dcn_v2": 30}
@@ -118,7 +121,7 @@ def tune_dcn_v2(
 
 def tune_sasrec(
     *, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, refit_final=True, device="cpu",
-    sample_users=SASRec.DEFAULT_SAMPLE_USERS,
+    sample_users=SASRec.DEFAULT_SAMPLE_USERS, tune=True,
 ):
     queries, personal, items, targets = snapshot(-DAY)
     truth = metrics.interactions(targets).sort_values(["user_id", "item_id"])
@@ -143,6 +146,27 @@ def tune_sasrec(
             final_personal, final_items, cutoff=0
         )
         return model.model.fit_trainer
+
+    if not tune:
+        print("SASRec | базовые параметры без Optuna")
+        folder = Path(out) / "sasrec"
+        folder.mkdir(parents=True, exist_ok=True)
+        seed_everything(42)
+        scores = {}
+
+        def record(epoch, score):
+            scores[epoch] = score
+
+        with TemporaryDirectory(dir=folder) as tmp:
+            fit_trial({}, Path(tmp), record)
+            epoch = max(scores, key=scores.get)
+            best = Path(tmp) / f"epoch={epoch}-Recall@200={scores[epoch]:.2f}.ckpt"
+            checkpoint = folder / "validation.ckpt"
+            best.replace(checkpoint)
+        if not refit_final:
+            return {"epochs": epoch + 1, "sample_users": sample_users}, checkpoint
+        seed_everything(42)
+        return save_final(refit({}, epoch + 1), folder)
 
     # Не перечитываем многогигабайтный лог ради идентификатора эксперимента.
     inputs = [Path("data/history.parquet").stat(), Path("data/catalog.parquet").stat()]
