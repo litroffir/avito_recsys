@@ -3,6 +3,9 @@ __pycache__/
 .ipynb_checkpoints/
 .venv/
 .venv-3.13/
-tests/*
-results/lightning/*
-results/*.cbm
+
+/results/*
+!/results/answer.csv
+!/results/answer_extra.csv
+!/results/metrics.csv
+!/results/trials.csv

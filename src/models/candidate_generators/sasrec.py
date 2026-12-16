@@ -182,13 +182,7 @@ class SASRec(HistoryGenerator):
         generator = cls(k=k, session_max_len=model.session_max_len, device=device)
         generator.model = model
         generator._personal, generator._items = personal, items
-        if history is None:
-            history = pl.scan_parquet("data/history.parquet")
-        events = (
-            history.lazy()
-            .filter(pl.col("event_time_offset_us") < cutoff)
-            .select("user_id", "item_id", ts="event_time_offset_us")
-        )
+        events = cls._events_before(cutoff, history)
         generator._prepare_inference(generator._query_events(events))
         generator._fitted = True
         return generator

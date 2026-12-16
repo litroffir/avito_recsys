@@ -1,16 +1,16 @@
 """Ранжирование объявлений с помощью CatBoost."""
 
-from typing import ClassVar
-
 import pandas as pd
 from catboost import CatBoost
 from catboost import CatBoostRanker as NativeRanker
+
+from . import BASE_FEATURES, top_k
 
 
 class CatBoostRanker:
     """Обучается на группах запросов и возвращает позиции кандидатов."""
 
-    FEATURES: ClassVar[list[str]] = ["views", "fav", "hours", "pop", "messages", "local_match"]
+    FEATURES = BASE_FEATURES
 
     def __init__(self, *, features=None, device="cpu", **params):
         self.FEATURES = list(features or self.FEATURES)
@@ -46,11 +46,7 @@ class CatBoostRanker:
 
         # У CatBoostRanker.predict нет task_type, у базового метода он есть.
         scores = CatBoost.predict(self.model, candidates[self.FEATURES], task_type=self.task_type)
-        # При равных оценках сохраняем порядок генератора.
-        ranked = candidates[["q", "item_id"]].assign(score=scores)
-        ranked = ranked.sort_values("score", ascending=False, kind="stable")
-        ranked["pos"] = ranked.groupby("q", sort=False).cumcount() + 1
-        return ranked.loc[ranked["pos"] <= k, ["q", "item_id", "pos"]]
+        return top_k(candidates, scores, k)
 
     def refit(self, train, validation):
         """Заново обучить модель на обоих срезах после валидации."""

@@ -1,92 +1,27 @@
-"""Подбор генераторов и объединение выдачи на одном временном срезе."""
+"""Генерация, объединение и разметка кандидатов на одном временном срезе."""
 
 import gc
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import numpy as np
-import optuna
 import pandas as pd
 import polars as pl
 from pytorch_lightning import seed_everything
 
 from src import metrics
 from src.data import DAY, GROUP, snapshot
-from src.hypertuning import DEFAULT_TRIALS, tune_sasrec
-from src.models import SASRec, CatBoostRanker, ItemKNN, TopPersonal
-from src.training.checkpoints import save_final
+from src.models import ItemKNN, SASRec, TopPersonal
+from src.models.rankers import BASE_FEATURES
+from src.training.artifacts import save_final
 
 SOURCES = ("top_personal", "item_knn", "sasrec")
 KEY = ["q", "item_id"]
 FEATURES = [
-    *CatBoostRanker.FEATURES,
+    *BASE_FEATURES,
     *(f"{source}_rank" for source in SOURCES),
     *(f"{source}_score" for source in SOURCES if source != "top_personal"),
     "common_users",
 ]
-DEFAULT_BUDGET = {"top_personal": 20, "item_knn": 20, "sasrec": DEFAULT_TRIALS["sasrec"]}
-INITIAL_PARAMS = {
-    "top_personal": {"message_weight": 0.0},
-    "item_knn": {"shrinkage": 0.0},
-}
-
-
-def _study(name, objective, out, trials):
-    folder = out / name
-    folder.mkdir(parents=True, exist_ok=True)
-    study = optuna.create_study(
-        study_name=name,
-        direction="maximize",
-        sampler=optuna.samplers.TPESampler(seed=42, n_startup_trials=3),
-    )
-    study.enqueue_trial(INITIAL_PARAMS[name])
-    study.optimize(objective, n_trials=trials, gc_after_trial=True)
-    study.trials_dataframe().to_csv(folder / "trials.csv", index=False)
-    (folder / "best_params.json").write_text(
-        json.dumps({"Recall@200": study.best_value, "params": study.best_params}, indent=2),
-        encoding="utf8",
-    )
-    return study.best_params
-
-
-def _tune_classical(out, trials):
-    queries, personal, items, targets = snapshot(-DAY)
-    truth = metrics.interactions(targets)
-    k = metrics.RECALL_K
-
-    def evaluate(model):
-        return metrics.recall200(metrics.recommendations(model.predict(queries)), truth)
-
-    def personal_trial(trial):
-        weight = trial.suggest_float("message_weight", 0.0, 100.0)
-        return evaluate(TopPersonal(k=k, message_weight=weight).fit(personal, items))
-
-    def knn_trial(trial):
-        # Сглаживание меняет только сортировку, матрица взаимодействий общая.
-        knn.shrinkage = trial.suggest_float("shrinkage", 0.0, 50.0)
-        return evaluate(knn)
-
-    def tune(name, objective):
-        return _study(name, objective, out, trials or DEFAULT_BUDGET[name])
-
-    params = {"top_personal": tune("top_personal", personal_trial)}
-    knn = ItemKNN(k=k).fit(personal, items, cutoff=-DAY)
-    params["item_knn"] = tune("item_knn", knn_trial)
-    return params
-
-
-def tune_generators(
-    out, trials, epochs, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
-    no_sasrec_tuning=False,
-):
-    params = _tune_classical(out, trials)
-    params["sasrec"], validation_checkpoint = tune_sasrec(
-        out=out, trials=trials or DEFAULT_BUDGET["sasrec"], epochs=epochs,
-        refit_final=False, device=device, sample_users=sasrec_sample_users,
-        tune=not no_sasrec_tuning,
-    )
-    return params, validation_checkpoint
 
 
 def merge_candidates(frames):
@@ -99,7 +34,7 @@ def merge_candidates(frames):
         columns = {"pos": f"{source}_rank"}
         if source != "top_personal":
             columns["score"] = f"{source}_score"
-        keep = [*KEY, *CatBoostRanker.FEATURES, *columns]
+        keep = [*KEY, *BASE_FEATURES, *columns]
         if source == "item_knn":
             keep.append("common_users")
         parts.append(rows[keep].rename(columns=columns))
@@ -107,10 +42,10 @@ def merge_candidates(frames):
         return pd.DataFrame(columns=[*KEY, *FEATURES, "pos"])
     # Сначала берём признаки пары из первого источника. Оценки остальных источников
     # присоединяем по ключу, не размножая одинаковые пары и не усредняя их ранги.
-    base = pd.concat([part[[*KEY, *CatBoostRanker.FEATURES]] for part in parts], ignore_index=True)
+    base = pd.concat([part[[*KEY, *BASE_FEATURES]] for part in parts], ignore_index=True)
     base = base.drop_duplicates(KEY).set_index(KEY)
     for part in parts:
-        base = base.join(part.drop(columns=CatBoostRanker.FEATURES).set_index(KEY), validate="1:1")
+        base = base.join(part.drop(columns=BASE_FEATURES).set_index(KEY), validate="1:1")
     rows = base.reindex(columns=FEATURES).fillna(0).reset_index()
     rows = rows.sort_values("q", kind="stable", ignore_index=True)
     rows["pos"] = rows.groupby("q", sort=False).cumcount() + 1
@@ -174,16 +109,26 @@ def candidate_batches(
             yield merged
 
 
-def ensemble_fold(cutoff, params, out, *, sasrec_checkpoint=None, device="cpu"):
+def build_fold(
+    cutoff, *, data=None, params=None, out=None, sasrec_checkpoint=None, device="cpu"
+):
+    """Вернуть размеченных кандидатов и все цели, включая промахи генераторов."""
     if cutoff > -DAY:
         raise ValueError("Для разметки нужны полные сутки после отсечения.")
-    data = snapshot(cutoff)
-    truth = metrics.interactions(data[3])
-    batches = candidate_batches(
-        data, cutoff, params, out, sasrec_checkpoint=sasrec_checkpoint, device=device
-    )
-    rows = pd.concat(batches, ignore_index=True).sort_values("q", kind="stable", ignore_index=True)
+    if data is None:
+        data = snapshot(cutoff)
+    queries, personal, items, targets = data
+    if params is None:
+        rows = TopPersonal().fit(personal, items).predict(queries)
+    else:
+        batches = candidate_batches(
+            data, cutoff, params, out, sasrec_checkpoint=sasrec_checkpoint, device=device
+        )
+        rows = pd.concat(batches, ignore_index=True).sort_values("q", kind="stable", ignore_index=True)
+
+    # Метки присоединяем только после отбора кандидатов.
+    truth = metrics.interactions(targets)
     labels = truth.rename(columns={"user_id": "q"}).assign(y=1)
     rows = rows.merge(labels, on=KEY, how="left", validate="1:1")
-    rows["y"] = rows["y"].fillna(0).astype(np.int32)
+    rows["y"] = rows["y"].fillna(0).astype("int32")
     return rows, truth

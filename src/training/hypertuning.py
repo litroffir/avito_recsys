@@ -1,6 +1,7 @@
 """Пространства поиска и обучение на временных срезах."""
 
 import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,9 +11,10 @@ from pytorch_lightning import seed_everything
 
 from src import metrics
 from src.data import DAY, snapshot
-from src.models import DCNV2, CatBoostRanker, SASRec
-from src.training.checkpoints import save_final
-from src.training.tuning import run_study
+from src.models import DCNV2, CatBoostRanker, ItemKNN, SASRec, TopPersonal
+
+from .artifacts import save_final
+from .tuning import run_study
 
 DEFAULT_TRIALS = {"catboost": 30, "sasrec": 20, "dcn_v2": 30}
 LR = {"low": 1e-5, "high": 1e-2, "log": True}
@@ -34,6 +36,11 @@ DCN_SPACE = {
     "weight_decay": {"low": 1e-6, "high": 1e-2, "log": True},
     "batch_size": [512, 1024, 2048, 4096],
     "pos_weight": [1, 5, 10, 25, 50],
+}
+DEFAULT_BUDGET = {"top_personal": 20, "item_knn": 20, "sasrec": DEFAULT_TRIALS["sasrec"]}
+INITIAL_PARAMS = {
+    "top_personal": {"message_weight": 0.0},
+    "item_knn": {"shrinkage": 0.0},
 }
 
 
@@ -121,9 +128,11 @@ def tune_dcn_v2(
 
 def tune_sasrec(
     *, out="results", trials=DEFAULT_TRIALS["sasrec"], epochs=30, refit_final=True, device="cpu",
-    sample_users=SASRec.DEFAULT_SAMPLE_USERS, tune=True,
+    sample_users=SASRec.DEFAULT_SAMPLE_USERS, tune=True, validation_data=None,
 ):
-    queries, personal, items, targets = snapshot(-DAY)
+    if validation_data is None:
+        validation_data = snapshot(-DAY)
+    queries, personal, items, targets = validation_data
     truth = metrics.interactions(targets).sort_values(["user_id", "item_id"])
     study_cache = {}
 
@@ -166,7 +175,8 @@ def tune_sasrec(
         if not refit_final:
             return {"epochs": epoch + 1, "sample_users": sample_users}, checkpoint
         seed_everything(42)
-        return save_final(refit({}, epoch + 1), folder)
+        # Optuna может повторно использовать final.ckpt при возобновлении подбора.
+        return save_final(refit({}, epoch + 1), folder, name="final_default.ckpt")
 
     # Не перечитываем многогигабайтный лог ради идентификатора эксперимента.
     inputs = [Path("data/history.parquet").stat(), Path("data/catalog.parquet").stat()]
@@ -186,3 +196,60 @@ def tune_sasrec(
         return result
     params, checkpoint = result
     return {**params, "sample_users": sample_users}, checkpoint
+
+
+def _generator_study(name, objective, out, trials):
+    folder = out / name
+    folder.mkdir(parents=True, exist_ok=True)
+    study = optuna.create_study(
+        study_name=name,
+        direction="maximize",
+        sampler=optuna.samplers.TPESampler(seed=42, n_startup_trials=3),
+    )
+    study.enqueue_trial(INITIAL_PARAMS[name])
+    study.optimize(objective, n_trials=trials, gc_after_trial=True)
+    study.trials_dataframe().to_csv(folder / "trials.csv", index=False)
+    (folder / "best_params.json").write_text(
+        json.dumps({"Recall@200": study.best_value, "params": study.best_params}, indent=2),
+        encoding="utf8",
+    )
+    return study.best_params
+
+
+def _tune_classical(data, out, trials):
+    queries, personal, items, targets = data
+    truth = metrics.interactions(targets)
+    k = metrics.RECALL_K
+
+    def evaluate(model):
+        return metrics.recall200(metrics.recommendations(model.predict(queries)), truth)
+
+    def personal_trial(trial):
+        weight = trial.suggest_float("message_weight", 0.0, 100.0)
+        return evaluate(TopPersonal(k=k, message_weight=weight).fit(personal, items))
+
+    def knn_trial(trial):
+        # Сглаживание меняет только сортировку, матрица взаимодействий общая.
+        knn.shrinkage = trial.suggest_float("shrinkage", 0.0, 50.0)
+        return evaluate(knn)
+
+    def tune(name, objective):
+        return _generator_study(name, objective, out, trials or DEFAULT_BUDGET[name])
+
+    params = {"top_personal": tune("top_personal", personal_trial)}
+    knn = ItemKNN(k=k).fit(personal, items, cutoff=-DAY)
+    params["item_knn"] = tune("item_knn", knn_trial)
+    return params
+
+
+def tune_generators(
+    validation_data, out, trials, epochs, *, device="cpu", sasrec_sample_users=SASRec.DEFAULT_SAMPLE_USERS,
+    no_sasrec_tuning=False,
+):
+    params = _tune_classical(validation_data, out, trials)
+    params["sasrec"], validation_checkpoint = tune_sasrec(
+        out=out, trials=trials or DEFAULT_BUDGET["sasrec"], epochs=epochs,
+        refit_final=False, device=device, sample_users=sasrec_sample_users,
+        tune=not no_sasrec_tuning, validation_data=validation_data,
+    )
+    return params, validation_checkpoint

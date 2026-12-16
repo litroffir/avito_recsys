@@ -1,2 +1,3 @@
 avito.sh text eol=lf
+avito.cmd text eol=crlf
 .python-version text eol=lf

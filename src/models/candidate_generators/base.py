@@ -19,19 +19,20 @@ class HistoryGenerator(ABC):
         self.k = k
         self._fitted = False
 
+    @staticmethod
+    def _events_before(cutoff, history):
+        if history is None:
+            history = pl.scan_parquet("data/history.parquet")
+        return history.lazy().filter(pl.col("event_time_offset_us") < cutoff).select(
+            *PAIR, ts="event_time_offset_us"
+        )
+
     def fit(self, personal, items, *, cutoff, history=None, **fit_params):
         """personal и items должны быть получены из snapshot с тем же cutoff."""
         self._fitted = False
-        if history is None:
-            history = pl.scan_parquet("data/history.parquet")
-        if isinstance(history, pl.DataFrame):
-            history = history.lazy()
-        events = history.filter(pl.col("event_time_offset_us") < cutoff).select(
-            *PAIR, ts="event_time_offset_us"
-        )
         self._personal = personal
         self._items = items
-        self._fit(events, **fit_params)
+        self._fit(self._events_before(cutoff, history), **fit_params)
         self._fitted = True
         return self
 

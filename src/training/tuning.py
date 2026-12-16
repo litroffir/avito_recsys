@@ -13,8 +13,7 @@ from optuna.trial import TrialState
 from pytorch_lightning import seed_everything
 from sqlalchemy.exc import ArgumentError
 
-from .checkpoints import retain_winner, save_final
-from .logging import export_trials
+from .artifacts import export_trials, retain_winner, save_final
 
 LOG = logging.getLogger(__name__)
 

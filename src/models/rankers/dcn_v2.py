@@ -8,11 +8,13 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from src.training.callbacks import TrainingProgress, check_validation, training_callbacks
 
+from . import BASE_FEATURES, top_k
+
 
 class DCNV2(LightningModule):
     """Ранкер с бинарной целью — первый контакт с продавцом."""
 
-    FEATURES = ("views", "fav", "hours", "pop", "messages", "local_match")
+    FEATURES = tuple(BASE_FEATURES)
 
     def __init__(self, hidden_dims=(64, 32), cross_layers=3, dropout=0.1, *, features=None):
         super().__init__()
@@ -149,7 +151,4 @@ class DCNV2(LightningModule):
         scores = []
         for batch in self._features(candidates).split(batch_size):
             scores.append(self(batch.to(self.mean.device)).cpu())
-        ranked = candidates[["q", "item_id"]].assign(score=torch.cat(scores).numpy())
-        ranked = ranked.sort_values("score", ascending=False, kind="stable")
-        ranked["pos"] = ranked.groupby("q", sort=False).cumcount() + 1
-        return ranked.loc[ranked["pos"] <= k, ["q", "item_id", "pos"]]
+        return top_k(candidates, torch.cat(scores).numpy(), k)
