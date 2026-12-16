@@ -51,6 +51,7 @@ class SASRec(HistoryGenerator):
             "session_max_len": session_max_len,
             "n_factors": n_factors,
             "epochs": epochs,
+            'batch_size': 512,
             "n_heads": 2,
             "n_blocks": 2,
             "loss": "BCE",
